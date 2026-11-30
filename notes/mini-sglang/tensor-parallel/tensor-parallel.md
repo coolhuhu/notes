@@ -10,8 +10,16 @@
 
 矩阵乘法满足以下性质：
 
-- $XW=X[W_0\mid W_1]=[XW_0\mid XW_1]$
-- $XW=[X_0\mid X_1]\begin{bmatrix}W_0\\W_1\end{bmatrix}=X_0W_0+X_1W_1$
+$$
+XW=X[W_0\mid W_1]=[XW_0\mid XW_1]
+$$
+
+$$
+XW=[X_0\mid X_1]\begin{bmatrix}
+W_0\\
+W_1
+\end{bmatrix}=X_0W_0+X_1W_1
+$$
 
 令：
 
@@ -34,27 +42,41 @@ $$
 XW=\begin{bmatrix}90&100&110&120\end{bmatrix}
 $$
 
-将 $W$ 按列划分为 $W_0$ 和 $W_1$:
+将 $W$ 按列划分为 $W_0$ 和 $W_1$ :
 
 $$
 W_0=
 \begin{bmatrix}
-1&2\\5&6\\9&10\\13&14
+1&2\\
+5&6\\
+9&10\\
+13&14
 \end{bmatrix}
 $$
 
 $$
 W_1=
 \begin{bmatrix}
-3&4\\7&8\\11&12\\15&16
+3&4\\
+7&8\\
+11&12\\
+15&16
 \end{bmatrix}
 $$
 
-那么 $XW_0=[90, 100]$，$XW_1=[110, 120]$，将两者 concat 起来，即 $XW=X[W_0\mid W_1]=[XW_0\mid XW_1]$
+那么 $XW_0=[90, 100]$ ， $XW_1=[110, 120]$ ，将两者 concat 起来，即 $XW=X[W_0\mid W_1]=[XW_0\mid XW_1]$
 
-将 X 按列划分 $X=[X_0\mid X_1]$，$X_0=[1,2]$，$X_1=[3,4]$
+将 X 按列划分 $X=[X_0\mid X_1]$ ， $X_0=[1,2]$ ， $X_1=[3,4]$
 
-将 $W$ 按行划分 $W=\begin{bmatrix}W_0\\ \hline W_1\end{bmatrix}$
+将 $W$ 按行划分：
+
+$$
+W=\begin{bmatrix}
+W_0\\
+\hline
+W_1
+\end{bmatrix}
+$$
 
 $$
 W_0=
@@ -72,7 +94,14 @@ W_1=
 \end{bmatrix}
 $$
 
-那么 $X_0W_0=[11, 14, 17, 20]$，$X_1W_1=[79, 86, 93, 100]$，将两者逐元素相加，即 $XW=[X_0\mid X_1]\begin{bmatrix}W_0\\W_1\end{bmatrix}=X_0W_0+X_1W_1$
+那么 $X_0W_0=[11, 14, 17, 20]$ ， $X_1W_1=[79, 86, 93, 100]$ ，将两者逐元素相加，即：
+
+$$
+XW=[X_0\mid X_1]\begin{bmatrix}
+W_0\\
+W_1
+\end{bmatrix}=X_0W_0+X_1W_1
+$$
 
 ---
 
