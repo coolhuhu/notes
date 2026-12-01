@@ -126,6 +126,53 @@ Column Parallel 被称为按输出维度切，Row Parallel 被称为按输入维
 - Column Parallel：每张 GPU 计算不同的输出特征。
 - Row Parallel：每张 GPU 共同计算相同输出特征的不同贡献。
 
-> [tensor_parallel.py](../code/mp/tensor_parallel.py) 实现了上述例子的 TP 计算。
+## Linear TP 计算示例
+
+[tensor_parallel.py](../code/mp/tensor_parallel.py) 是一个简单的 Linear TP 计算示例，实现了上述例子的 Column Parallel 和 Row Parallel 计算。
 
 ## 以 mini-sglang 为例讲解推理服务中的 TP 实现
+
+要实现 TP 计算，首先要拆权重，即将模型权重拆分到不同的 GPU 上；其次是拆计算，即输入如何拆分到不同的 GPU 上计算，不同 GPU 上的部分计算结果如何合并成完整的计算结果。本小节将以 mini-sglang 中的 Qwen3-0.6B 模型为例，讲解真实的推理服务中，TP 计算是如何实现的？
+
+### 权重如何切分
+
+在开启 TP 的情况下，模型的权重在模型初始化的过程中就切分到不同的 GPU 上。引擎会根据传入的 tp-size 的大小来初始化对应数量的进程，每个进程执行相似的权重加载逻辑和计算逻辑来实现 TP 计算。
+
+```python
+@dataclass(frozen=True)
+class DistributedInfo:  # should not export from here
+    rank: int   # 编号，一般为 0 到 tp_size - 1
+    size: int   # tp size
+
+    def is_primary(self) -> bool:
+        return self.rank == 0
+```
+
+rank 也即理解为一组 TP 计算的 GPU 组中的 GPU 编号。若 tp size 为 4，那么启动 4 个进程管理 4 块 GPU，其 rank 值为 0 到 3，通过进程并行的方式实现 TP 的计算。因为 TP 计算使得每块 GPU 上计算的结果都是不完整的，需要将参与 TP 计算的 GPU 组中每块 GPU 上的计算结果与组内的其他 GPU 上的结算结果进行同步，一般通过广播的形式，使得每块 GPU 上都获取到组内其他 GPU 上的计算结果，这样参与 TP 计算的每块 GPU 最终通过广播的形式都获取到了完整的计算结果。最后，一般将 rank = 0 的 GPU 将最终的计算结果以某种方式传递出去。
+
+```python
+# server_args.tp_info is DistributedInfo 类实例
+world_size = server_args.tp_info.size
+for i in range(world_size):
+    new_args = replace(
+        server_args,
+        # 更新每个进程的 rank
+        tp_info=DistributedInfo(i, world_size),
+    )
+    mp.Process(
+        target=_run_scheduler,
+        args=(new_args, ack_queue),
+        daemon=False,
+        name=f"minisgl-TP{i}-scheduler",
+    ).start()
+```
+
+根据 tp size 启动对应的进程后，每个进程在初始化过程中会加载模型权重，加载过程中以某种方式只加载部分权重参数到自己进程所管理的 GPU 上。
+
+```python
+# engine.py __init__
+set_rope_device(self.device)
+with torch.device("meta"), torch_dtype(config.dtype):
+    self.model = create_model(config.model_config)
+self.model.load_state_dict(self._load_weight_state_dict(config))
+```
