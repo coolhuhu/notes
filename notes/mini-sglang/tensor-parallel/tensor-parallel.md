@@ -107,7 +107,8 @@ $$
 
 TP 就是利用上述矩阵乘法的性质，将模型的一部分权重（即矩阵 $W$）按列划分（Column Parallel）或按行划分（Row Parallel）到不同的 GPU 上进行并行计算，然后通过 GPU 之间的通信，将每个 GPU 上计算的部分结果同步到参与并行计算的 GPU 上，然后得到完整的计算结果。
 
-Column Parallel 被称为按输出维度切，Row Parallel 被称为按输入维度切。这需要结合 Liner 层中的权重存放 shape 来理解。TODO
+Column Parallel 也被称为按输出维度切，Row Parallel 也被称为按输入维度切。这需要结合 Liner 层中的权重的 shape 来理解。对于 [torch.nn.Linear(in_features, out_features, bias)](https://docs.pytorch.org/docs/2.15/generated/torch.nn.Linear.html)，其内部至少有一个参数（即 tensor） weight，若传入的 `bias=True`，则还会有一个 bias 参数。weight 这个 tensor 的 shape 为 `(out_features, in_features)`，Linear 的矩阵计算公式为：$y = xW^T + b$，其中 $x$ 的 shape 为 `(*, in_feature)`。根据 Linear 的计算公式，weight 在计算时，需要先进行转置，转置后 shape 变为 `(in_features, out_features)`，此时我们就可以对应到 “Column Parallel 也被称为按输出维度(out_features)切，Row Parallel 也被称为按输入维度切(in_features)”。又因为 weight 的实际 shape 为 `(out_features, in_features)`，所以 Column Parallel 从 `dim 0` 切，Row Parallel 从 `dim 1` 切。下文的 [权重如何切分](#权重如何切分) 小节会讲到。
+
 
 |                  | Column Parallel         | Row Parallel                 |
 | ---------------- | ----------------------- | ---------------------------- |
@@ -320,20 +321,25 @@ for file in tqdm(files, desc="Loading weights", disable=not tp_info.is_primary()
 
     为什么这么做？通过将小矩阵乘法合并为一次大矩阵乘法，减少 kernel 的 launch，提高 GPU 的利用率。
 
-    得到 Q、K、V 的三次矩阵乘法：
+    Q、K、V 的三次矩阵乘法合并为一次大矩阵乘法：
 
-    $$
-    Q=XW_q\\
-    K=XW_k\\
-    V=XW_v\\
-    $$
+$$
+Q=XW_q
+$$
 
-    合并为一次矩阵乘法：
+$$
+K=XW_k
+$$
 
-    $$
-    XW_{qkv}=X[W_q\mid W_k\mid W_v]=[XW_q\mid XW_k\mid XW_v]
-    $$
+$$
+V=XW_v
+$$
 
+$$
+XW_{qkv}=X[W_q\mid W_k\mid W_v]=[XW_q\mid XW_k\mid XW_v]
+$$
+
+---
 
 ```python
 def _shard_tensor(key: str, value: torch.Tensor, r: int, n: int, num_kv_heads: int):
@@ -358,10 +364,41 @@ def _shard_tensor(key: str, value: torch.Tensor, r: int, n: int, num_kv_heads: i
         return value
 ```
 
-`_shard_tensor` 切分细节：
+权重切分方式如下：
+
+1. 如下类型进行 Column Parallel 切分；
+
+    ```python
+    _SPLIT_DIM_0 = [".q_proj", ".k_proj", ".v_proj", ".gate_proj", ".up_proj"]
+    ```
+
+    在 Column Parallel 切分情景下，还需要额外考虑 kv head 的数量少于 tp size 的情况，这种情况常对应于分组查询注意力机制（GQA）。举一个例子，kv head 的数量为 8，q head 数量为 16，每两个 q head 共用一个 kv head。若 tp size 为 16，每个 rank 上的 GPU 保存一个 q head 的权重，此时 kv head 数量小于 tp size，为了使得每个 rank 上的 q 都能和其对应部分的 kv 进行 attention 计算，需要将 kv head 切分并复制到 GPU 上。
+    
+    ```txt
+    rank0 -> (q_0, kv_0),
+    rank1 -> (q_1, kv_0),
+    rank2 -> (q_2, kv_1),
+    rank3 -> (q_3, kv_1),
+    ...
+    ...
+    rank14 -> (q_14, kv_7),
+    rank15 -> (q_15, kv_7),
+    ```
+
+2. 如下类型进行 Row Parallel 切分；
+
+    ```python
+    _SPLIT_DIM_1 = [".o_proj", ".down_proj"]
+    ```
+
+3. `lm_head` 或 `embed_tokens` 在 token 维度按 tp size 切分；
+
+4. 不在上述情形的，不切分；
+
+**为什么是按照上述方式进行权重的 TP 切分？**
+
+模型 TP 切分的方式取决于模型各子模块之间的推理逻辑依赖，仍然以 mini-sglang 中的 Qwen3-0.6B 为例，从 token_id 输入模型开始，说明为什么要按照上述逻辑切分。
 
 
-
-
-#### 切分权重后，计算如何并行
+### 切分权重后，计算如何并行
 
