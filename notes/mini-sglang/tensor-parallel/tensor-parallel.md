@@ -136,7 +136,7 @@ Column Parallel 被称为按输出维度切，Row Parallel 被称为按输入维
 
 ### 权重如何切分
 
-在开启 TP 的情况下，模型的权重在模型初始化的过程中就切分到不同的 GPU 上。引擎会根据传入的 tp-size 的大小来初始化对应数量的进程，每个进程执行相似的权重加载逻辑和计算逻辑来实现 TP 计算。
+在开启 TP 的情况下，模型权重会在模型加载权重的过程中切分到不同的 GPU 上。引擎会根据传入的 tp-size 的大小来初始化对应数量的进程，每个进程执行相似的权重加载逻辑和计算逻辑来实现 TP 计算。
 
 ```python
 @dataclass(frozen=True)
@@ -176,3 +176,192 @@ with torch.device("meta"), torch_dtype(config.dtype):
     self.model = create_model(config.model_config)
 self.model.load_state_dict(self._load_weight_state_dict(config))
 ```
+
+具体地，每个进程先创建模型结构实例，然后再加载模型权重文件。在 Qwen3 的模型结构定义中，模型权重的初始化形式如下，通过 `torch.empty` 进行权重的“占位符”，然后在 `with torch.device("meta")` 上下文管理器的包装下，在创建模型结构实例时，不会产生对应的真实权重，而是通过 `load_state_dict` 方法的调用执行 TP 场景下的权重加载。
+
+```python
+# layers/linear.py
+class _LinearTPImpl(BaseOP):
+    """Real implementation of a linear layer with tensor parallelism."""
+
+    def __init__(
+        self,
+        full_isize: int,
+        full_osize: int,
+        local_isize: int,
+        local_osize: int,
+        has_bias: bool,
+    ):
+        self.full_input_size = full_isize
+        self.full_output_size = full_osize
+        self.local_input_size = local_isize
+        self.local_output_size = local_osize
+        self.weight = torch.empty(local_osize, local_isize)
+        self.bias = torch.empty(local_osize) if has_bias else None
+```
+
+在 mini-sglang 中，model 以及 model 的子模块都直接或间接继承 `BaseOP` 类，可以查看 `models/qwen3.py`。`model.load_state_dict` 方法的调用，将切分好的模型权重（load_weight 方法中实现模型权重的 TP 切分）递归的赋值给 model 中的各个子模块。
+
+几个编码细节在这里提一下:
+
+- 通过类继承的方式，使得 `model.load_state_dict` 方法的调用能够通过 `self.__dict__` 的递归遍历，访问到 model 的所有属性，也即能够遍历到所有的权重属性。
+
+- 将模型结构初始化和模型权重加载进行解耦分离，使得引擎能够方便的处理 TP、DP 等模型加载场景。
+
+- 使用流式迭代器加载模型权重，降低 CPU 内存峰值。`load_weight` 返回的是一个 iterator。
+
+```python
+# layers/base.py
+class BaseOP:
+    ...
+
+    def load_state_dict(
+            self,
+            state_dict: _STATE_DICT,
+            *,
+            prefix: str = "",
+            _internal: bool = False,
+        ) -> None:
+        for name, param in self.__dict__.items():
+            if name.startswith("_"):
+                continue
+            if isinstance(param, torch.Tensor):
+                item = state_dict.pop(_concat_prefix(prefix, name))
+                setattr(self, name, item)
+            elif isinstance(param, BaseOP):
+                param.load_state_dict(
+                    state_dict, prefix=_concat_prefix(prefix, name), _internal=True
+                )
+
+# engine/engine.py
+def _load_weight_state_dict(self, config: EngineConfig) -> Dict[str, torch.Tensor]:
+    if config.use_dummy_weight:
+        ...
+    else:
+        return {k: v.to(self.dtype) for k, v in load_weight(config.model_path, self.device)}
+
+# models/weight.py
+def load_weight(model_path: str, device: torch.device) -> Iterator[Tuple[str, torch.Tensor]]:
+    ...
+```
+
+`load_weight` 方法会执行实际的模型权重 TP 切分。具体地，遍历每个模型权重文件，获取每个权重文件中存储的权重名（tensor name）和权重值（即 tensor），然后根据权重名调用 `_shard_tensor` 方法进行 tensor 的切分，只保留存储在该进程所管理的 GPU 显存上的部分 tensor。qwen3-0.6B 模型中 tensor name 如下所示：
+
+```python
+# qwen3-0.6B 模型权重名
+lm_head.weight
+model.embed_tokens.weight
+model.layers.0.input_layernorm.weight
+model.layers.0.mlp.down_proj.weight
+model.layers.0.mlp.gate_proj.weight
+model.layers.0.mlp.up_proj.weight
+model.layers.0.post_attention_layernorm.weight
+model.layers.0.self_attn.k_norm.weight
+model.layers.0.self_attn.k_proj.weight
+model.layers.0.self_attn.o_proj.weight
+model.layers.0.self_attn.q_norm.weight
+model.layers.0.self_attn.q_proj.weight
+model.layers.0.self_attn.v_proj.weight
+model.layers.1.input_layernorm.weight
+model.layers.1.mlp.down_proj.weight
+model.layers.1.mlp.gate_proj.weight
+model.layers.1.mlp.up_proj.weight
+model.layers.1.post_attention_layernorm.weight
+model.layers.1.self_attn.k_norm.weight
+model.layers.1.self_attn.k_proj.weight
+model.layers.1.self_attn.o_proj.weight
+model.layers.1.self_attn.q_norm.weight
+model.layers.1.self_attn.q_proj.weight
+model.layers.1.self_attn.v_proj.weight
+...
+```
+
+`load_state_dict` 方法中使用通过 `state_dict.pop(_concat_prefix(prefix, name))` 匹配到模型权重名，然后调用 `setattr(self, name, item)` 设置 TP 切分后的模型权重。下面详细讲解一下 `load_weight` 方法，看看其是如何进行 TP 切分的。
+
+```python
+# models/weight.py:load_weight
+for file in tqdm(files, desc="Loading weights", disable=not tp_info.is_primary()):
+    with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
+        for name in f.keys():
+            ...
+            raw = f.get_tensor(name)
+            name = name.removeprefix("language_model.")
+            tensor = _shard_tensor(name, raw, tp_info.rank, tp_info.size, config.num_kv_heads)
+            del raw
+
+            if (info := _get_merge_info(name)) is None:
+                out = (name, tensor)
+            else:
+                merged_key, slot, all_slots = info
+                merge_buf.setdefault(merged_key, {})[slot] = tensor
+                if not all(s in merge_buf[merged_key] for s in all_slots):
+                    continue
+                parts = [merge_buf[merged_key][s] for s in all_slots]
+                del merge_buf[merged_key]
+                out = (merged_key, torch.cat(parts, dim=0))
+            ...
+            yield out[0], out[1]
+```
+
+1. 依次处理每个模型文件，对于较大参数量的模型，会将模型权重拆分到多个文件进行保存。
+
+2. 处理单个模型文件中的权重。
+    
+    如下遍历语句，在从磁盘中加载模型文件时，每遍历一个 (name, tensor) 时，会将 tensor 直接加载到该进程所管理的 GPU 上。
+    ```python
+    with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
+        for name in f.keys():
+            ...
+    ```
+
+3. `_shard_tensor` 方法对加载的 raw tensor 进行分片。然后返回分片后的 tensor，`del raw` “删除” raw tensor。 分片方法的细节，下面展开介绍。
+
+4. 将同一层相同模块中切片后的 `q_proj`、`k_proj`、`v_proj` 权重 concat 为 `qkv_proj`，`gate_proj`、`up_proj` concat 为 `gate_up_proj`。例如，将 `model.layers.0.self_attn.q_proj.weight`、`model.layers.0.self_attn.k_proj.weight`、`model.layers.0.self_attn.v_proj.weight` concat 为 `model.layers.0.self_attn.qkv_proj.weight`，将 `model.layers.0.mlp.gate_proj.weight`、`model.layers.0.mlp.up_proj.weight` concat 为 `model.layers.0.mlp.gate_up_proj.weight`。
+
+    为什么这么做？通过将小矩阵乘法合并为一次大矩阵乘法，减少 kernel 的 launch，提高 GPU 的利用率。
+
+    得到 Q、K、V 的三次矩阵乘法：
+
+    $$
+    Q=XW_q\\
+    K=XW_k\\
+    V=XW_v\\
+    $$
+
+    合并为一次矩阵乘法：
+
+    $$
+    XW_{qkv}=X[W_q\mid W_k\mid W_v]=[XW_q\mid XW_k\mid XW_v]
+    $$
+
+
+```python
+def _shard_tensor(key: str, value: torch.Tensor, r: int, n: int, num_kv_heads: int):
+    """Extract rank r's shard from a single tensor. Returns a contiguous copy."""
+    if any(key.count(sub) for sub in _SPLIT_DIM_0):
+        is_kv_proj = any(key.count(sub) for sub in (".k_proj", ".v_proj"))
+        if is_kv_proj and num_kv_heads is not None and num_kv_heads < n:
+            # K/V 投影，且 KV head 数少于 TP 数：按 head 选择并复制 (GQA)
+            head_dim = value.shape[0] // num_kv_heads
+            head_idx = r * num_kv_heads // n
+            return value[head_idx * head_dim : (head_idx + 1) * head_dim].clone()
+        return value.chunk(n, dim=0)[r].clone()
+    elif any(key.count(sub) for sub in _SPLIT_DIM_1):
+        return value.chunk(n, dim=1)[r].clone()
+    elif key.count("lm_head") or key.count("embed_tokens"):
+        num_embeddings = value.shape[0]
+        num_embeddings_per_partition = div_ceil(num_embeddings, n)
+        vocab_start_idx = r * num_embeddings_per_partition
+        vocab_end_idx = min((r + 1) * num_embeddings_per_partition, num_embeddings)
+        return value[vocab_start_idx:vocab_end_idx, :].clone()
+    else:
+        return value
+```
+
+`_shard_tensor` 切分细节：
+
+
+
+
+#### 切分权重后，计算如何并行
+
