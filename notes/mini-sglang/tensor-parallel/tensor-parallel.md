@@ -107,7 +107,7 @@ $$
 
 TP 就是利用上述矩阵乘法的性质，将模型的一部分权重（即矩阵 $W$）按列划分（Column Parallel）或按行划分（Row Parallel）到不同的 GPU 上进行并行计算，然后通过 GPU 之间的通信，将每个 GPU 上计算的部分结果同步到参与并行计算的 GPU 上，然后得到完整的计算结果。
 
-Column Parallel 也被称为按输出维度切，Row Parallel 也被称为按输入维度切。这需要结合 Liner 层中的权重的 shape 来理解。对于 [torch.nn.Linear(in_features, out_features, bias)](https://docs.pytorch.org/docs/2.15/generated/torch.nn.Linear.html)，其内部至少有一个参数（即 tensor） weight，若传入的 `bias=True`，则还会有一个 bias 参数。weight 这个 tensor 的 shape 为 `(out_features, in_features)`，Linear 的矩阵计算公式为：$y = xW^T + b$，其中 $x$ 的 shape 为 `(*, in_feature)`。根据 Linear 的计算公式，weight 在计算时，需要先进行转置，转置后 shape 变为 `(in_features, out_features)`，此时我们就可以对应到 “Column Parallel 也被称为按输出维度(out_features)切，Row Parallel 也被称为按输入维度切(in_features)”。又因为 weight 的实际 shape 为 `(out_features, in_features)`，所以 Column Parallel 从 `dim 0` 切，Row Parallel 从 `dim 1` 切。下文的 [权重如何切分](#权重如何切分) 小节会讲到。
+Column Parallel 也被称为按输出维度切，Row Parallel 也被称为按输入维度切。这需要结合 Liner 层中的权重的 shape 来理解。对于 [torch.nn.Linear(in_features, out_features, bias)](https://docs.pytorch.org/docs/2.15/generated/torch.nn.Linear.html)，其内部至少有一个参数（即 tensor） weight，若传入的 `bias=True`，则还会有一个 bias 参数。weight 这个 tensor 的 shape 为 `(out_features, in_features)`，Linear 的矩阵计算公式为：$`y=xW^T+b`$，其中 $x$ 的 shape 为 `(*, in_feature)`。根据 Linear 的计算公式，weight 在计算时，需要先进行转置，转置后 shape 变为 `(in_features, out_features)`，此时我们就可以对应到 “Column Parallel 也被称为按输出维度(out_features)切，Row Parallel 也被称为按输入维度切(in_features)”。又因为 weight 的实际 shape 为 `(out_features, in_features)`，所以 Column Parallel 从 `dim 0` 切，Row Parallel 从 `dim 1` 切。下文的 [权重如何切分](#权重如何切分) 小节会讲到。
 
 
 |                  | Column Parallel         | Row Parallel                 |
@@ -395,10 +395,78 @@ def _shard_tensor(key: str, value: torch.Tensor, r: int, n: int, num_kv_heads: i
 
 4. 不在上述情形的，不切分；
 
+---
+
 **为什么是按照上述方式进行权重的 TP 切分？**
 
-模型 TP 切分的方式取决于模型各子模块之间的推理逻辑依赖，仍然以 mini-sglang 中的 Qwen3-0.6B 为例，从 token_id 输入模型开始，说明为什么要按照上述逻辑切分。
+TP 的目的是将模型权重拆分到多张GPU上，使得一张GPU放不下的模型权重可以通过拆分的方式在多张GPU上进行并行计算并协同得到结果，TP 切分需要保证矩阵计算的正确性，因此，模型中的哪个模块需要进行切分，怎样切分，需要从模型各子模块之间的推理逻辑依赖进行考虑。下面仍然以 mini-sglang 中的 Qwen3-0.6B 为例，从 input_ids 输入模型开始，说明为什么 TP 是按照上述逻辑切分权重。
 
+Qwen3-0.6 的计算逻辑如下：
+```python
+VocabParallelEmbedding
 
-### 切分权重后，计算如何并行
+DecoderLayer(28层)
+    RMSNormFused
+
+    Qwen3Attn(x)
+        qkv_proj.forward(x)
+        o = attn.forward(qkv)
+        return o_proj.forward(o)
+
+    RMSNormFused
+
+    Qwen3MLP(x)
+        gate_up = gate_up_proj.forward(x)
+        y = act_fn(gate_up)
+        return down_proj.forward(y)
+
+RMSNormFused
+```
+
+---
+
+**为什么 `lm_head` 或 `embed_tokens` 在 token 维度按 tp size 切分？**
+
+模型的输入是 input_ids，第一步就是把 input_ids 转换为 embedding 矩阵。以 Qwen3-0.6B 和 Qwen3.8-2.4T-A95B 为例，Qwen3-0.6B 的 vocab_size 是 151,936，embedding_dim 是 1024，参数量约 155.6M，bfloat16 精度的话需要约 0.31GB 显存；Qwen3.8-2.4T-A95B 的 vocab_size 是 248,320，embedding_dim 是 8192，参数量约 2.034B，bfloat16 精度的话需要约 4.07GB 显存。若 embedding 权重不进行切片，则每张 GPU 上都要保存一份完整的 embedding 权重，模型越大，显存重复占用浪费就越多。
+
+```python
+# models/qwen3.py:Qwen3Model.forward
+def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+    x = self.embed_tokens.forward(input_ids)
+    ...
+
+# layers/embeddings.py:VocabParallel.forward
+def forward(self, x: torch.Tensor) -> torch.Tensor:
+    from minisgl.kernel import indexing
+
+    y = indexing(
+        weights=self.weight,
+        indices=x,
+        vocab_range=self.vocab_range if self.tp_size > 1 else None,
+    )
+
+    return self._comm.all_reduce(y) if self.tp_size > 1 else y
+```
+
+模型的 embedding 权重的 shape 为 (vocab_size, embedding_dim)，embeding 的 TP 切分方式是按照 token 维度，也即 vocab_size 维度进行切分，每个 rank 上保留一个连续范围的 embedding，输入的 input_id 在各个 rank 上进行查找，若某个 rank 上没有查找到 token id，则返回全零值的 embedding，然后所有 rank 进行一次 all reduce 通信计算，这样所有的 rank 上都具备了输入 input_id 转换后的 embedding。
+
+---
+
+**选用 Column Parallel 和 Row Parallel 方式切分的依据是什么？**
+
+以 Qwen3Attn 中的计算逻辑为例，解释为什么 [".q_proj", ".k_proj", ".v_proj"] 按照 Column Parallel 切分计算， [".o_proj"] 按照 Row Parallel 切分计算。
+
+正如 ["理解 TP 实现原理"](#理解-tp-实现原理) 中解释的矩阵分块乘法的性质，q_proj、k_proj、v_proj 计算分别得到 q、k、v 的输入是完整未切分的输入，q_proj、k_proj、v_proj 按照 Colunm 进行了切分，因此经过计算后，得到的 q、k、v 是部分输出，即得到的 q、k、v 是按照输入维度切分的部分输出。q、k、v 进行 attention 公式计算后，得到的仍然是按照输入维度切分的部分输出。q、k、v attention 计算的结果还要进行一次 o_proj 变换，而此时的 o_proj 的输入是按照输入维度切分的后，因此 o_proj 按照 Row 进行切分后进行一次 all reduce，GPU组上的每块 GPU 就又获取到了相同的结果。这样先按照 Column 切分计算后的输出刚好适合做为按照 Row 切分的输入，在保证了计算正确性的同时，减少一次 GPU 间的通行。
+
+同理，Qwen3MLP 中 gate_up_proj 和 down_proj 的切分逻辑也是相同的。
+
+---
+
+**为什么有些模块不切分？**
+
+input_id 转换为 embedding 后，其 shape 为 (input_id_len, embedding_dim)，然后进入多层 DecoderLayer 计算。在 DecoderLayer 中，第一步先对输入进行一次 RMSNormFused 计算，因为 RMSNormFused 计算需要计算每个 input id 的 hidden 矩阵的均方根值，而均方根值的计算不利于利用矩阵分块乘法的特性，因此 TP 不切 RMSNormFused 模块中的权重。
+
+其他在 TP 场景下不切分的模块和 RMSNormFused 模块逻辑相同。
+
+---
 
