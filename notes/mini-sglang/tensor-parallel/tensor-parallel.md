@@ -456,7 +456,7 @@ def forward(self, x: torch.Tensor) -> torch.Tensor:
 
 以 Qwen3Attn 中的计算逻辑为例，解释为什么 [".q_proj", ".k_proj", ".v_proj"] 按照 Column Parallel 切分计算， [".o_proj"] 按照 Row Parallel 切分计算。
 
-正如 ["理解 TP 实现原理"](#理解-tp-实现原理) 中解释的矩阵分块乘法的性质，q_proj、k_proj、v_proj 计算分别得到 q、k、v 的输入是完整未切分的输入，q_proj、k_proj、v_proj 按照 Colunm 进行了切分，因此经过计算后，得到的 q、k、v 是部分输出，即得到的 q、k、v 是按照输入维度切分的部分输出。q、k、v 进行 attention 公式计算后，得到的仍然是按照输入维度切分的部分输出。q、k、v attention 计算的结果还要进行一次 o_proj 变换，而此时的 o_proj 的输入是按照输入维度切分的后，因此 o_proj 按照 Row 进行切分后进行一次 all reduce，GPU组上的每块 GPU 就又获取到了相同的结果。这样先按照 Column 切分计算后的输出刚好适合做为按照 Row 切分的输入，在保证了计算正确性的同时，减少一次 GPU 间的通行。
+正如 ["理解 TP 实现原理"](#理解-tp-实现原理) 中解释的矩阵分块乘法的性质，q_proj、k_proj、v_proj 计算分别得到 q、k、v 的输入是完整未切分的输入，q_proj、k_proj、v_proj 按照 Colunm 进行了切分，因此经过计算后，得到的 q、k、v 是部分输出，即得到的 q、k、v 是按照输入维度切分的部分输出。q、k、v 进行 attention 公式计算后，得到的仍然是按照输入维度切分的部分输出。q、k、v attention 计算的结果还要进行一次 o_proj 变换，而此时的 o_proj 的输入是按照输入维度切分的后，因此 o_proj 按照 Row 进行切分后进行一次 all reduce，GPU组上的每块 GPU 就又获取到了相同的结果。这样先按照 Column 切分计算后的输出刚好适合做为按照 Row 切分的输入，在保证了计算正确性的同时，减少一次 GPU 间的通信。
 
 同理，Qwen3MLP 中 gate_up_proj 和 down_proj 的切分逻辑也是相同的。
 
@@ -467,6 +467,3 @@ def forward(self, x: torch.Tensor) -> torch.Tensor:
 input_id 转换为 embedding 后，其 shape 为 (input_id_len, embedding_dim)，然后进入多层 DecoderLayer 计算。在 DecoderLayer 中，第一步先对输入进行一次 RMSNormFused 计算，因为 RMSNormFused 计算需要计算每个 input id 的 hidden 矩阵的均方根值，而均方根值的计算不利于利用矩阵分块乘法的特性，因此 TP 不切 RMSNormFused 模块中的权重。
 
 其他在 TP 场景下不切分的模块和 RMSNormFused 模块逻辑相同。
-
----
-
